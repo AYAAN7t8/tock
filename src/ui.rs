@@ -1,0 +1,561 @@
+//! The Thock window: a small native panel like the Mac app's menu-bar popover.
+//! Drawn with plain GDI into a back buffer (no UI framework), so it costs almost no RAM.
+//! Closing it hides it; Thock keeps running in the tray.
+
+use crate::synth::{FAMILIES, PROFILES};
+use crate::sys::{self, wide, CallMode};
+use crate::*;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_SHOW_UI: u32 = WM_APP + 3;
+const WM_FIT_UI: u32 = WM_APP + 4;
+pub const UI_CLASS: &str = "ThockWindow";
+const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+const WIDTH: f32 = 380.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Cmd(usize),
+    Volume,
+    Tone,
+}
+
+#[derive(Clone, Copy)]
+enum F {
+    Title,
+    Status,
+    Label,
+    Name,
+    Blurb,
+    Body,
+}
+
+#[derive(Clone, Copy)]
+enum C {
+    Text,
+    Sub,
+}
+
+enum Elem {
+    Text { r: RECT, text: String, font: F, color: C, flags: u32 },
+    Toggle { r: RECT, hr: RECT, on: bool, hit: Hit },
+    SwitchBtn { r: RECT, name: &'static str, blurb: &'static str, selected: bool, hit: Hit },
+    Slider { r: RECT, value: f32, hit: Hit },
+    SegBg { r: RECT },
+    SegPart { r: RECT, label: &'static str, selected: bool, hit: Hit },
+    Button { r: RECT, label: &'static str, hit: Hit },
+    Line { r: RECT },
+}
+
+impl Elem {
+    fn hit(&self) -> Option<(RECT, Hit)> {
+        match self {
+            Elem::Toggle { hr, hit, .. } => Some((*hr, *hit)),
+            Elem::SwitchBtn { r, hit, .. } | Elem::Slider { r, hit, .. } | Elem::SegPart { r, hit, .. } | Elem::Button { r, hit, .. } => {
+                Some((*r, *hit))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub struct Fonts {
+    dpi: u32,
+    f: [HFONT; 6],
+}
+
+impl Fonts {
+    fn new(dpi: u32) -> Self {
+        let s = dpi as f32 / 96.0;
+        let face = wide("Segoe UI");
+        let mk = |size: f32, weight: i32| unsafe {
+            CreateFontW(-(size * s).round() as i32, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                DEFAULT_PITCH as u32, face.as_ptr())
+        };
+        Fonts { dpi, f: [mk(19.0, 600), mk(12.0, 400), mk(10.5, 700), mk(13.0, 600), mk(11.0, 400), mk(13.0, 400)] }
+    }
+    fn get(&self, f: F) -> HFONT {
+        self.f[f as usize]
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in self.f {
+            unsafe { DeleteObject(f) };
+        }
+    }
+}
+
+struct Pal {
+    bg: u32,
+    card: u32,
+    hover: u32,
+    text: u32,
+    sub: u32,
+    accent: u32,
+    soft: u32,
+    line: u32,
+    track: u32,
+    off: u32,
+    knob: u32,
+}
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |c: u32, sh: u32| ((c >> sh) & 0xFF) as f32;
+    let mix = |sh: u32| (ch(a, sh) * t + ch(b, sh) * (1.0 - t)).round() as u32;
+    mix(0) | (mix(8) << 8) | (mix(16) << 16)
+}
+
+fn pal(dark: bool) -> Pal {
+    if dark {
+        let (bg, accent) = (rgb(28, 30, 36), rgb(255, 138, 61));
+        Pal { bg, card: rgb(39, 42, 50), hover: rgb(48, 52, 61), text: rgb(236, 236, 238), sub: rgb(150, 156, 168),
+              accent, soft: blend(accent, bg, 0.2), line: rgb(51, 54, 62), track: rgb(60, 64, 73), off: rgb(78, 83, 94),
+              knob: rgb(250, 250, 250) }
+    } else {
+        let (bg, accent) = (rgb(247, 246, 243), rgb(226, 105, 24));
+        Pal { bg, card: rgb(235, 233, 228), hover: rgb(225, 222, 215), text: rgb(29, 29, 31), sub: rgb(110, 110, 116),
+              accent, soft: blend(accent, bg, 0.16), line: rgb(221, 218, 211), track: rgb(212, 209, 202), off: rgb(196, 193, 186),
+              knob: rgb(255, 255, 255) }
+    }
+}
+
+fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+    RECT { left: l, top: t, right: r, bottom: b }
+}
+
+fn inside(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+// ---------------------------------------------------------------- window plumbing
+
+pub unsafe fn register(hinst: HINSTANCE, icon: HICON) {
+    let class = wide(UI_CLASS);
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(ui_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: icon,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class.as_ptr(),
+    };
+    RegisterClassW(&wc);
+}
+
+pub unsafe fn create(hinst: HINSTANCE) -> HWND {
+    let (class, title) = (wide(UI_CLASS), wide("Thock"));
+    CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 400, 760,
+        null_mut(), null_mut(), hinst, null())
+}
+
+unsafe extern "system" fn ui_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let x = (l & 0xFFFF) as i16 as i32;
+    let y = ((l >> 16) & 0xFFFF) as i16 as i32;
+    let handled = match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let ok = with_app(|a| a.paint_ui(hdc)).is_some();
+            EndPaint(hwnd, &ps);
+            if !ok {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            Some(0)
+        }
+        WM_ERASEBKGND => Some(1),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE => with_app(|a| {
+            a.ui_mouse(msg, x, y);
+            0
+        }),
+        WM_FIT_UI => with_app(|a| {
+            a.fit_ui();
+            0
+        }),
+        WM_DPICHANGED => {
+            let r = &*(l as *const RECT);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            PostMessageW(hwnd, WM_FIT_UI, 0, 0);
+            Some(0)
+        }
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE); // keep running in the tray
+            sys::trim_memory();
+            Some(0)
+        }
+        _ => None,
+    };
+    handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l))
+}
+
+// ---------------------------------------------------------------- app side
+
+impl App {
+    pub fn show_ui(&mut self) {
+        unsafe {
+            self.apply_theme();
+            self.fit_ui();
+            ShowWindow(self.ui, if IsIconic(self.ui) != 0 { SW_RESTORE } else { SW_SHOW });
+            SetForegroundWindow(self.ui);
+        }
+    }
+
+    pub fn refresh_ui(&self) {
+        unsafe {
+            if IsWindowVisible(self.ui) != 0 {
+                InvalidateRect(self.ui, null(), 0);
+            }
+        }
+    }
+
+    /// Follows the Windows app theme (dark title bar too).
+    pub fn apply_theme(&mut self) {
+        self.dark = !sys::light_apps();
+        let on: BOOL = self.dark as BOOL;
+        unsafe {
+            DwmSetWindowAttribute(self.ui, 20, &on as *const BOOL as _, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        unsafe { GetDpiForWindow(self.ui).max(96) as f32 / 96.0 }
+    }
+
+    pub fn fit_ui(&mut self) {
+        unsafe {
+            let dpi = GetDpiForWindow(self.ui).max(96);
+            let s = dpi as f32 / 96.0;
+            let (_, h) = self.layout(s);
+            let mut r = rect(0, 0, (WIDTH * s).round() as i32, h);
+            AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let mut cur: RECT = std::mem::zeroed();
+            GetWindowRect(self.ui, &mut cur);
+            if cur.right - cur.left != w || cur.bottom - cur.top != h {
+                SetWindowPos(self.ui, null_mut(), 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    fn layout(&self, s: f32) -> (Vec<Elem>, i32) {
+        let px = |v: f32| (v * s).round() as i32;
+        let (w, pad) = (px(WIDTH), px(18.0));
+        let st = &self.settings;
+        let single = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+        let mut e = Vec::with_capacity(64);
+        let mut y = pad;
+
+        // Header: title, live stats, master switch.
+        e.push(Elem::Text { r: rect(pad, y, w - pad - px(60.0), y + px(26.0)), text: "Thock".into(), font: F::Title, color: C::Text, flags: single });
+        e.push(Elem::Text { r: rect(pad, y + px(26.0), w - pad - px(56.0), y + px(44.0)), text: self.status_line(), font: F::Status, color: C::Sub, flags: single });
+        let tr = rect(w - pad - px(44.0), y + px(10.0), w - pad, y + px(34.0));
+        e.push(Elem::Toggle { r: tr, hr: tr, on: st.enabled, hit: Hit::Cmd(CMD_ENABLED) });
+        y += px(58.0);
+
+        // Switch grid, grouped by family.
+        let gap = px(6.0);
+        let colw = (w - 2 * pad - 2 * gap) / 3;
+        let bh = px(46.0);
+        let cur = self.profile_index();
+        for fam in FAMILIES {
+            e.push(Elem::Text { r: rect(pad, y, w - pad, y + px(16.0)), text: fam.to_uppercase(), font: F::Label, color: C::Sub, flags: single });
+            y += px(20.0);
+            for (k, (i, p)) in PROFILES.iter().enumerate().filter(|(_, p)| p.family == fam).enumerate() {
+                let x = pad + (k as i32 % 3) * (colw + gap);
+                let yy = y + (k as i32 / 3) * (bh + gap);
+                e.push(Elem::SwitchBtn { r: rect(x, yy, x + colw, yy + bh), name: p.name, blurb: p.blurb, selected: i == cur, hit: Hit::Cmd(CMD_PROFILE + i) });
+            }
+            y += bh + px(12.0);
+        }
+        y += px(2.0);
+        e.push(Elem::Line { r: rect(pad, y, w - pad, y + px(1.0).max(1)) });
+        y += px(14.0);
+
+        // Sliders.
+        let (lab, valw, rh) = (px(62.0), px(52.0), px(28.0));
+        e.push(Elem::Text { r: rect(pad, y, pad + lab, y + rh), text: "Volume".into(), font: F::Body, color: C::Sub, flags: single });
+        e.push(Elem::Slider { r: rect(pad + lab, y, w - pad - valw, y + rh), value: st.volume as f32, hit: Hit::Volume });
+        e.push(Elem::Text { r: rect(w - pad - valw, y, w - pad, y + rh), text: format!("{}%", (st.volume * 100.0).round()), font: F::Body, color: C::Sub, flags: single | DT_RIGHT });
+        y += rh + px(6.0);
+        e.push(Elem::Text { r: rect(pad, y, pad + lab, y + rh), text: "Warm".into(), font: F::Body, color: C::Sub, flags: single });
+        e.push(Elem::Slider { r: rect(pad + lab, y, w - pad - valw, y + rh), value: ((st.tone + 1.0) / 2.0) as f32, hit: Hit::Tone });
+        e.push(Elem::Text { r: rect(w - pad - valw, y, w - pad, y + rh), text: "Bright".into(), font: F::Body, color: C::Sub, flags: single | DT_RIGHT });
+        y += rh + px(12.0);
+        e.push(Elem::Line { r: rect(pad, y, w - pad, y + px(1.0).max(1)) });
+        y += px(10.0);
+
+        // Toggles: the whole row is clickable.
+        let login = sys::launch_at_login();
+        for (label, on, cmd) in [
+            ("Spatial audio", st.spatial, CMD_SPATIAL),
+            ("Key release sound", st.key_release, CMD_RELEASE),
+            ("Mouse clicks", st.mouse, CMD_MOUSE),
+            ("Launch at login", login, CMD_LOGIN),
+        ] {
+            let row = rect(pad, y, w - pad, y + px(34.0));
+            e.push(Elem::Text { r: rect(pad, y, w - pad - px(60.0), y + px(34.0)), text: label.into(), font: F::Body, color: C::Text, flags: single });
+            let t = rect(w - pad - px(40.0), y + px(6.0), w - pad, y + px(28.0));
+            e.push(Elem::Toggle { r: t, hr: row, on, hit: Hit::Cmd(cmd) });
+            y += px(34.0);
+        }
+
+        // Call behaviour (segmented control).
+        let rh = px(40.0);
+        e.push(Elem::Text { r: rect(pad, y, w - pad - px(186.0), y + rh), text: "When the mic is in use".into(), font: F::Body, color: C::Text, flags: single });
+        let seg = rect(w - pad - px(180.0), y + px(6.0), w - pad, y + px(34.0));
+        e.push(Elem::SegBg { r: seg });
+        let sw = (seg.right - seg.left) / 3;
+        for (i, m) in CallMode::ALL.iter().enumerate() {
+            let l = seg.left + sw * i as i32;
+            let r = if i == 2 { seg.right } else { l + sw };
+            e.push(Elem::SegPart { r: rect(l, seg.top, r, seg.bottom), label: m.name(), selected: *m == st.call_mode, hit: Hit::Cmd(CMD_CALL + i) });
+        }
+        y += rh + px(6.0);
+        e.push(Elem::Line { r: rect(pad, y, w - pad, y + px(1.0).max(1)) });
+        y += px(12.0);
+
+        // Footer.
+        e.push(Elem::Text { r: rect(pad, y, w - pad, y + px(18.0)), text: "Ctrl+Alt+Shift+K toggles sound · closing keeps it in the tray".into(), font: F::Blurb, color: C::Sub, flags: single });
+        y += px(28.0);
+        let bh = px(32.0);
+        e.push(Elem::Button { r: rect(pad, y, pad + px(118.0), y + bh), label: "Play sample", hit: Hit::Cmd(CMD_DEMO) });
+        e.push(Elem::Button { r: rect(w - pad - px(84.0), y, w - pad, y + bh), label: "Quit", hit: Hit::Cmd(CMD_QUIT) });
+        y += bh + pad;
+        (e, y)
+    }
+
+    pub fn paint_ui(&mut self, hdc_win: HDC) {
+        unsafe {
+            let dpi = GetDpiForWindow(self.ui).max(96);
+            if self.fonts.as_ref().map_or(true, |f| f.dpi != dpi) {
+                self.fonts = Some(Fonts::new(dpi));
+            }
+            let s = dpi as f32 / 96.0;
+            let px = |v: f32| (v * s).round() as i32;
+            let p = pal(self.dark);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(self.ui, &mut rc);
+            let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
+
+            let dc = CreateCompatibleDC(hdc_win);
+            let bmp = CreateCompatibleBitmap(hdc_win, cw, ch);
+            let old_bmp = SelectObject(dc, bmp);
+            fill(dc, &rc, p.bg);
+            SetBkMode(dc, TRANSPARENT as i32);
+
+            let (elems, height) = self.layout(s);
+            let fonts = self.fonts.as_ref().unwrap();
+            let hov = self.hover_pt;
+            let is_hover = |r: &RECT| hov.is_some_and(|(x, y)| inside(r, x, y)) && self.drag.is_none();
+
+            for el in &elems {
+                match el {
+                    Elem::Text { r, text, font, color, flags } => {
+                        let c = match color { C::Text => p.text, C::Sub => p.sub };
+                        draw_text(dc, text, *r, fonts.get(*font), c, *flags);
+                    }
+                    Elem::Line { r } => fill(dc, r, p.line),
+                    Elem::Toggle { r, hr, on, .. } => {
+                        let h = r.bottom - r.top;
+                        let mut track = if *on { p.accent } else { p.off };
+                        if is_hover(hr) {
+                            track = blend(track, p.text, 0.88);
+                        }
+                        round(dc, *r, h, track);
+                        let m = px(3.0);
+                        let d = h - 2 * m;
+                        let kx = if *on { r.right - m - d } else { r.left + m };
+                        ellipse(dc, rect(kx, r.top + m, kx + d, r.top + m + d), p.knob);
+                    }
+                    Elem::SwitchBtn { r, name, blurb, selected, .. } => {
+                        let bg = if *selected { p.soft } else if is_hover(r) { p.hover } else { p.card };
+                        round(dc, *r, px(16.0), bg);
+                        if *selected {
+                            outline(dc, *r, px(16.0), p.accent, px(1.5).max(1));
+                        }
+                        let center = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                        draw_text(dc, name, rect(r.left + px(4.0), r.top + px(5.0), r.right - px(4.0), r.top + px(26.0)), fonts.get(F::Name),
+                                  if *selected { p.accent } else { p.text }, center);
+                        draw_text(dc, blurb, rect(r.left + px(4.0), r.top + px(24.0), r.right - px(4.0), r.bottom - px(5.0)), fonts.get(F::Blurb), p.sub, center);
+                    }
+                    Elem::Slider { r, value, .. } => {
+                        let kr = px(8.0);
+                        let cy = (r.top + r.bottom) / 2;
+                        let (x0, x1) = (r.left + kr, r.right - kr);
+                        let kx = x0 + ((x1 - x0) as f32 * value.clamp(0.0, 1.0)).round() as i32;
+                        let th = px(4.0).max(2);
+                        round(dc, rect(x0, cy - th / 2, x1, cy - th / 2 + th), th, p.track);
+                        round(dc, rect(x0, cy - th / 2, kx, cy - th / 2 + th), th, p.accent);
+                        let grow = if is_hover(r) || self.drag.is_some() { px(1.0) } else { 0 };
+                        ellipse(dc, rect(kx - kr - grow, cy - kr - grow, kx + kr + grow, cy + kr + grow), p.accent);
+                        let inner = px(3.0);
+                        ellipse(dc, rect(kx - kr + inner, cy - kr + inner, kx + kr - inner, cy + kr - inner), p.knob);
+                    }
+                    Elem::SegBg { r } => round(dc, *r, px(14.0), p.card),
+                    Elem::SegPart { r, label, selected, .. } => {
+                        let i = px(3.0);
+                        let ir = rect(r.left + i, r.top + i, r.right - i, r.bottom - i);
+                        if *selected {
+                            round(dc, ir, px(11.0), p.soft);
+                        } else if is_hover(r) {
+                            round(dc, ir, px(11.0), p.hover);
+                        }
+                        draw_text(dc, label, *r, fonts.get(F::Blurb), if *selected { p.accent } else { p.text },
+                                  DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                    }
+                    Elem::Button { r, label, .. } => {
+                        round(dc, *r, px(14.0), if is_hover(r) { p.hover } else { p.card });
+                        draw_text(dc, label, *r, fonts.get(F::Body), p.text, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                    }
+                }
+            }
+
+            BitBlt(hdc_win, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+
+            self.ui_hits = elems.iter().filter_map(|e| e.hit()).collect();
+            if height != ch {
+                PostMessageW(self.ui, WM_FIT_UI, 0, 0);
+            }
+        }
+    }
+
+    pub fn ui_mouse(&mut self, msg: u32, x: i32, y: i32) {
+        let idx = self.ui_hits.iter().position(|(r, _)| inside(r, x, y));
+        unsafe {
+            match msg {
+                WM_MOUSEMOVE => {
+                    if self.hover_pt.is_none() {
+                        let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.ui, dwHoverTime: 0 };
+                        TrackMouseEvent(&mut t);
+                    }
+                    let before = self.hover_pt.and_then(|(hx, hy)| self.ui_hits.iter().position(|(r, _)| inside(r, hx, hy)));
+                    self.hover_pt = Some((x, y));
+                    if let Some(d) = self.drag {
+                        self.apply_drag(d, x);
+                    } else if before != idx {
+                        self.refresh_ui();
+                    }
+                }
+                WM_MOUSELEAVE => {
+                    self.hover_pt = None;
+                    self.refresh_ui();
+                }
+                WM_LBUTTONDOWN => {
+                    self.pressed = idx;
+                    if let Some(i) = idx {
+                        let h = self.ui_hits[i].1;
+                        if matches!(h, Hit::Volume | Hit::Tone) {
+                            self.drag = Some(h);
+                            SetCapture(self.ui);
+                            self.apply_drag(h, x);
+                        }
+                    }
+                }
+                WM_LBUTTONUP => {
+                    if let Some(d) = self.drag.take() {
+                        ReleaseCapture();
+                        self.settings.save();
+                        match d {
+                            Hit::Volume => self.player.demo_async(),
+                            _ => self.reload(true),
+                        }
+                    } else if idx.is_some() && idx == self.pressed {
+                        if let Hit::Cmd(c) = self.ui_hits[idx.unwrap()].1 {
+                            self.command(c);
+                        }
+                    }
+                    self.pressed = None;
+                    self.refresh_ui();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_drag(&mut self, h: Hit, x: i32) {
+        let Some((r, _)) = self.ui_hits.iter().find(|(_, hit)| *hit == h).copied() else { return };
+        let kr = (8.0 * self.scale()).round() as i32;
+        let span = (r.right - r.left - 2 * kr).max(1);
+        let v = ((x - r.left - kr) as f64 / span as f64).clamp(0.0, 1.0);
+        match h {
+            Hit::Volume => {
+                self.settings.volume = (v * 100.0).round() / 100.0;
+                self.push();
+            }
+            Hit::Tone => self.settings.tone = ((v * 2.0 - 1.0) * 20.0).round() / 20.0,
+            Hit::Cmd(_) => {}
+        }
+        self.update_tray(windows_sys::Win32::UI::Shell::NIM_MODIFY);
+        self.refresh_ui();
+    }
+}
+
+// ---------------------------------------------------------------- GDI helpers
+
+unsafe fn fill(dc: HDC, r: &RECT, color: u32) {
+    let b = CreateSolidBrush(color);
+    FillRect(dc, r, b);
+    DeleteObject(b);
+}
+
+unsafe fn round(dc: HDC, r: RECT, radius: i32, color: u32) {
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let b = CreateSolidBrush(color);
+    let ob = SelectObject(dc, b);
+    let op = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+}
+
+unsafe fn outline(dc: HDC, r: RECT, radius: i32, color: u32, width: i32) {
+    let pen = CreatePen(PS_SOLID, width, color);
+    let op = SelectObject(dc, pen);
+    let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    let i = width / 2;
+    RoundRect(dc, r.left + i, r.top + i, r.right - i + 1, r.bottom - i + 1, radius, radius);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+}
+
+unsafe fn ellipse(dc: HDC, r: RECT, color: u32) {
+    let b = CreateSolidBrush(color);
+    let ob = SelectObject(dc, b);
+    let op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, r.left, r.top, r.right + 1, r.bottom + 1);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+}
+
+unsafe fn draw_text(dc: HDC, text: &str, mut r: RECT, font: HFONT, color: u32, flags: u32) {
+    let mut w: Vec<u16> = text.encode_utf16().collect();
+    let of = SelectObject(dc, font);
+    SetTextColor(dc, color);
+    DrawTextW(dc, w.as_mut_ptr(), w.len() as i32, &mut r, flags);
+    SelectObject(dc, of);
+}
