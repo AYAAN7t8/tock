@@ -1,4 +1,4 @@
-"""Draws the Thock icon and writes assets/thock.ico, assets/thock.png and assets/thock.res.
+"""Draws the Tock icon and writes assets/tock.ico, assets/tock.png and assets/tock.res.
 
 Pure standard library (no Pillow): shapes are rendered with 4x4 supersampling.
 Run from the repo root:  python tools/make_icon.py
@@ -117,7 +117,7 @@ def main():
         data = png(s, rgba) if s >= 64 else bmp(s, rgba)
         images.append((s, data))
         if s == 256:
-            (out / "thock.png").write_bytes(png(s, rgba))
+            (out / "tock.png").write_bytes(png(s, rgba))
 
     # .ico
     ico = struct.pack("<HHH", 0, 1, len(images))
@@ -126,7 +126,7 @@ def main():
         ico += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(data), offset)
         offset += len(data)
     ico += b"".join(d for _, d in images)
-    (out / "thock.ico").write_bytes(ico)
+    (out / "tock.ico").write_bytes(ico)
 
     # .res: RT_ICON entries + one RT_GROUP_ICON (id 1), linked straight into the exe.
     def entry(rtype, name, data, flags):
@@ -141,11 +141,11 @@ def main():
         res += entry(3, i, data, 0x1010)
         group += struct.pack("<BBBBHHIH", s % 256, s % 256, 0, 0, 1, 32, len(data), i)
     res += entry(14, 1, group, 0x1030)
-    (out / "thock.res").write_bytes(res)
+    (out / "tock.res").write_bytes(res)
 
     resources = {3: [(i, d) for i, (_, d) in enumerate(images, start=1)], 14: [(1, group)]}
-    (out / "thock-res.o").write_bytes(coff_rsrc(resources))
-    print(f"wrote {out / 'thock.ico'} ({len(ico)} bytes), thock.res, thock-res.o, thock.png")
+    (out / "tock-res.o").write_bytes(coff_rsrc(resources))
+    print(f"wrote {out / 'tock.ico'} ({len(ico)} bytes), tock.res, tock-res.o, tock.png")
 
 
 def coff_rsrc(resources):

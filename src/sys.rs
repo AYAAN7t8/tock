@@ -70,7 +70,7 @@ impl Default for Settings {
 
 fn settings_path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Thock").join("settings.txt")
+    base.join("Tock").join("settings.txt")
 }
 
 impl Settings {
@@ -182,7 +182,7 @@ fn any_recording(path: &str) -> bool {
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "Thock";
+const RUN_VALUE: &str = "Tock";
 
 pub fn exe_path() -> String {
     let mut buf = [0u16; 1024];
@@ -209,7 +209,7 @@ pub fn set_launch_at_login(on: bool) {
     }
 }
 
-/// True when apps use the light theme (for the Thock window).
+/// True when apps use the light theme (for the Tock window).
 pub fn light_apps() -> bool {
     reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme")
         != Some(0)

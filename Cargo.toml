@@ -1,13 +1,16 @@
 [package]
-name = "thock"
+name = "tock"
 version = "0.1.0"
 edition = "2021"
-description = "Mechanical keyboard sounds for Windows, synthesized live. Port of rashcasm/thock."
+license = "MIT"
+repository = "https://github.com/AYAAN7t8/tock"
+description = "Mechanical keyboard sounds for Windows, synthesized live. Windows port of rashcasm/thock."
 
 build = "build.rs"
 
 [dependencies]
 cpal = "0.15"
+windows-targets = "0.52"
 
 [dependencies.windows-sys]
 version = "0.59"

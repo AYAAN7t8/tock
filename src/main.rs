@@ -1,10 +1,11 @@
-//! Thock for Windows: mechanical keyboard sounds, synthesized live, from the system tray.
+//! Tock: mechanical keyboard sounds for Windows, synthesized live (a port of Thock for macOS).
 //! No window and no UI framework: a tray icon, a native menu, two low-level input hooks
 //! and a small audio mixer, so it stays at a few MB of RAM.
 
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod gfx;
 mod keys;
 mod synth;
 mod sys;
@@ -212,7 +213,7 @@ impl App {
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = if self.settings.enabled { self.icon_on } else { self.icon_off };
             let name = &PROFILES[self.profile_index()].name;
-            let tip = format!("Thock · {} · {}\n{}", name, if self.settings.enabled { "on" } else { "off" }, self.status_line());
+            let tip = format!("Tock · {} · {}\n{}", name, if self.settings.enabled { "on" } else { "off" }, self.status_line());
             for (i, c) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
                 nid.szTip[i] = c;
             }
@@ -231,8 +232,8 @@ impl App {
             let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
             let radio = |on: bool| MFT_RADIOCHECK | if on { MF_CHECKED } else { MF_UNCHECKED };
 
-            add(menu, MF_STRING | MF_GRAYED, 0, &format!("Thock · {}", self.status_line()));
-            add(menu, MF_STRING | MF_DEFAULT, CMD_OPEN, "Open Thock");
+            add(menu, MF_STRING | MF_GRAYED, 0, &format!("Tock · {}", self.status_line()));
+            add(menu, MF_STRING | MF_DEFAULT, CMD_OPEN, "Open Tock");
             add(menu, MF_SEPARATOR, 0, "");
             add(menu, MF_STRING | check(s.enabled), CMD_ENABLED, "Sound on\tCtrl+Alt+Shift+K");
             add(menu, MF_SEPARATOR, 0, "");
@@ -493,12 +494,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 fn main() {
     unsafe {
         // One copy at a time.
-        let mutex_name = wide("Local\\ThockForWindows.SingleInstance");
+        let mutex_name = wide("Local\\Tock.SingleInstance");
         let _mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
         let tray_only = std::env::args().any(|a| a == "--tray");
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Already running: bring its window up instead of starting a second copy.
-            let class = wide("ThockTrayWindow");
+            let class = wide("TockTrayWindow");
             let existing = FindWindowW(class.as_ptr(), null());
             if !existing.is_null() && !tray_only {
                 AllowSetForegroundWindow(ASFW_ANY);
@@ -509,7 +510,7 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let hinst = GetModuleHandleW(null());
-        let class = wide("ThockTrayWindow");
+        let class = wide("TockTrayWindow");
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wndproc),
@@ -523,7 +524,7 @@ fn main() {
             lpszClassName: class.as_ptr(),
         };
         RegisterClassW(&wc);
-        let title = wide("Thock");
+        let title = wide("Tock");
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
 
         let app_icon = LoadIconW(hinst, 1 as _);

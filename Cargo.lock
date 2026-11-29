@@ -662,11 +662,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "thock"
+name = "tock"
 version = "0.1.0"
 dependencies = [
  "cpal",
  "windows-sys 0.59.0",
+ "windows-targets 0.52.6",
 ]
 
 [[package]]
