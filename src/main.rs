@@ -24,7 +24,6 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -70,6 +69,7 @@ pub(crate) struct App {
     pressed: Option<usize>,
     drag: Option<ui::Hit>,
     dark: bool,
+    glass: bool,
     fonts: Option<ui::Fonts>,
 }
 
@@ -507,7 +507,7 @@ fn main() {
             }
             return;
         }
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        sys::set_dpi_awareness();
 
         let hinst = GetModuleHandleW(null());
         let class = wide("TockTrayWindow");
@@ -558,6 +558,7 @@ fn main() {
             pressed: None,
             drag: None,
             dark: true,
+            glass: false,
             fonts: None,
         };
         app.push();

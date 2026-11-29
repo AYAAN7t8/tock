@@ -264,3 +264,70 @@ pub fn trim_memory() {
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
+
+// ---------------------------------------------------------------- Windows 10 compatibility
+// Per-monitor DPI functions arrived in later Windows 10 builds (1607/1703). Loading them at
+// runtime keeps the exe starting on every Windows 10 version, with older fallbacks.
+
+use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+unsafe fn proc_addr(dll: &str, name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
+    let lib = LoadLibraryW(wide(dll).as_ptr());
+    if lib.is_null() {
+        return None;
+    }
+    GetProcAddress(lib, name.as_ptr())
+}
+
+/// Best available DPI awareness: per-monitor v2 (1703+), per-monitor (8.1+), or system.
+pub fn set_dpi_awareness() {
+    unsafe {
+        if let Some(f) = proc_addr("user32.dll", b"SetProcessDpiAwarenessContext\0") {
+            let f: unsafe extern "system" fn(isize) -> BOOL = std::mem::transmute(f);
+            if f(-4) != 0 {
+                return;
+            }
+        }
+        if let Some(f) = proc_addr("shcore.dll", b"SetProcessDpiAwareness\0") {
+            let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            if f(2) == 0 {
+                return;
+            }
+        }
+        if let Some(f) = proc_addr("user32.dll", b"SetProcessDPIAware\0") {
+            let f: unsafe extern "system" fn() -> BOOL = std::mem::transmute(f);
+            f();
+        }
+    }
+}
+
+/// DPI of the monitor the window is on (1607+), else the system DPI.
+pub fn dpi_for_window(hwnd: HWND) -> u32 {
+    unsafe {
+        if let Some(f) = proc_addr("user32.dll", b"GetDpiForWindow\0") {
+            let f: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(f);
+            let d = f(hwnd);
+            if d > 0 {
+                return d;
+            }
+        }
+        let dc = GetDC(null_mut());
+        let d = GetDeviceCaps(dc, LOGPIXELSX as _);
+        ReleaseDC(null_mut(), dc);
+        if d > 0 { d as u32 } else { 96 }
+    }
+}
+
+/// Client size to window size for a DPI (1607+), else the classic call.
+pub fn adjust_window_rect(r: &mut RECT, style: u32, dpi: u32) {
+    unsafe {
+        if let Some(f) = proc_addr("user32.dll", b"AdjustWindowRectExForDpi\0") {
+            let f: unsafe extern "system" fn(*mut RECT, u32, BOOL, u32, u32) -> BOOL = std::mem::transmute(f);
+            if f(r, style, 0, 0, dpi) != 0 {
+                return;
+            }
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(r, style, 0, 0);
+    }
+}

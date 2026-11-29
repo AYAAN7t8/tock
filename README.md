@@ -4,7 +4,9 @@
 
 Mechanical keyboard sounds for Windows, synthesized live. There are no recordings: every click and thock is built from damped sines and filtered noise when the app starts.
 
-**[Download Tock.exe](https://github.com/AYAAN7t8/tock/releases/latest)** for Windows 10 (version 1703 or later) and Windows 11, 64-bit. There's nothing to install: download the file and run it.
+**[Download Tock.exe](https://github.com/AYAAN7t8/tock/releases/latest)** for Windows 10 and Windows 11, 64-bit. There's nothing to install: download the file and run it.
+
+<p align="center"><img src="assets/screenshot.png" width="640" alt="The Tock window: switch sets on the left, volume, tone and toggles on the right, over a translucent acrylic background"></p>
 
 Tock is a Windows port of [Thock](https://github.com/rashcasm/thock), a macOS menu bar app by rashcasm.
 
@@ -18,9 +20,10 @@ Tock is a Windows port of [Thock](https://github.com/rashcasm/thock), a macOS me
 
 ## Light on resources
 
-- About **3 MB of private RAM** (~18 MB working set) and ~0% CPU when idle
+- About **5 MB of private RAM** (~20 MB working set) and ~0% CPU when idle
 - A single ~500 KB `.exe` with no runtime or installer
-- A native window drawn with plain GDI (no web view, no UI framework) and a tray icon
+- A native window drawn with GDI+ (no web view, no UI framework) and a tray icon
+- Translucent acrylic background on Windows 11; a solid background on Windows 10
 - Sounds are stored as 16-bit, and only the selected switch is kept in memory
 
 ## Use

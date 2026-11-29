@@ -15,9 +15,17 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[repr(C)]
+struct Margins {
+    l: i32,
+    r: i32,
+    t: i32,
+    b: i32,
+}
+windows_targets::link!("dwmapi.dll" "system" fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const Margins) -> i32);
 
 pub const WM_SHOW_UI: u32 = WM_APP + 3;
 const WM_FIT_UI: u32 = WM_APP + 4;
@@ -162,12 +170,12 @@ const COPPER: u32 = rgb(224, 112, 40);
 fn pal(dark: bool) -> Pal {
     if dark {
         Pal { bg: rgb(22, 23, 26), panel: rgb(29, 30, 34), card: rgb(34, 35, 40), hover: rgb(42, 44, 50), raised: rgb(52, 54, 61),
-              border: rgb(48, 50, 56), text: rgb(236, 236, 238), sub: rgb(156, 158, 165), muted: rgb(110, 112, 120),
+              border: rgb(48, 50, 56), text: rgb(236, 236, 238), sub: rgb(166, 168, 175), muted: rgb(134, 136, 144),
               on: rgb(236, 236, 238), on_knob: rgb(22, 23, 26), off: rgb(64, 66, 74), knob: rgb(236, 236, 238),
               track: rgb(56, 58, 65), line: rgb(43, 45, 51), shadow: rgb(10, 10, 12) }
     } else {
         Pal { bg: rgb(243, 243, 241), panel: rgb(250, 250, 249), card: rgb(255, 255, 255), hover: rgb(238, 238, 235), raised: rgb(255, 255, 255),
-              border: rgb(222, 222, 218), text: rgb(28, 28, 30), sub: rgb(96, 96, 102), muted: rgb(140, 140, 146),
+              border: rgb(222, 222, 218), text: rgb(28, 28, 30), sub: rgb(88, 88, 94), muted: rgb(118, 118, 124),
               on: rgb(28, 28, 30), on_knob: rgb(255, 255, 255), off: rgb(204, 204, 200), knob: rgb(255, 255, 255),
               track: rgb(220, 220, 216), line: rgb(230, 230, 226), shadow: rgb(190, 186, 178) }
     }
@@ -300,21 +308,30 @@ impl App {
         self.dark = !sys::light_apps();
         let on: BOOL = self.dark as BOOL;
         unsafe {
-            DwmSetWindowAttribute(self.ui, 20, &on as *const BOOL as _, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
+            if DwmSetWindowAttribute(self.ui, 20, &on as *const BOOL as _, 4) != 0 {
+                DwmSetWindowAttribute(self.ui, 19, &on as *const BOOL as _, 4); // Windows 10 1809-1909
+            }
+            // Translucent acrylic backdrop (Windows 11 22H2+). Older Windows refuses it and stays opaque.
+            let acrylic: i32 = 3; // DWMSBT_TRANSIENTWINDOW
+            self.glass = DwmSetWindowAttribute(self.ui, 38, &acrylic as *const i32 as _, 4) == 0;
+            if self.glass {
+                let m = Margins { l: -1, r: -1, t: -1, b: -1 };
+                DwmExtendFrameIntoClientArea(self.ui, &m);
+            }
         }
     }
 
     fn scale(&self) -> f32 {
-        unsafe { GetDpiForWindow(self.ui).max(96) as f32 / 96.0 }
+        sys::dpi_for_window(self.ui).max(96) as f32 / 96.0
     }
 
     pub fn fit_ui(&mut self) {
         unsafe {
-            let dpi = GetDpiForWindow(self.ui).max(96);
+            let dpi = sys::dpi_for_window(self.ui).max(96);
             let s = dpi as f32 / 96.0;
             let (_, h) = self.layout(s);
             let mut r = rect(0, 0, (WIDTH * s).round() as i32, h);
-            AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi);
+            sys::adjust_window_rect(&mut r, STYLE, dpi);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let mut cur: RECT = std::mem::zeroed();
             GetWindowRect(self.ui, &mut cur);
@@ -430,7 +447,7 @@ impl App {
 
     pub fn paint_ui(&mut self, hdc_win: HDC) {
         unsafe {
-            let dpi = GetDpiForWindow(self.ui).max(96);
+            let dpi = sys::dpi_for_window(self.ui).max(96);
             if self.fonts.as_ref().map_or(true, |f| f.dpi != dpi) {
                 self.fonts = Some(Fonts::new(dpi));
             }
@@ -443,12 +460,20 @@ impl App {
             let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
 
             let dc = CreateCompatibleDC(hdc_win);
-            let bmp = CreateCompatibleBitmap(hdc_win, cw, ch);
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = cw;
+            bmi.bmiHeader.biHeight = -ch;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             let old_bmp = SelectObject(dc, bmp);
-            let bgb = CreateSolidBrush(p.bg);
-            FillRect(dc, &rc, bgb);
-            DeleteObject(bgb);
-            SetBkMode(dc, TRANSPARENT as i32);
+            // See-through surfaces when the acrylic backdrop is on.
+            let sa: u8 = if self.glass { 170 } else { 255 };
+            let sa2: u8 = if self.glass { 210 } else { 255 };
+            let bg_a: u8 = if self.glass { if self.dark { 150 } else { 170 } } else { 255 };
+            let mut icon_at: Option<RECT> = None;
 
             let (elems, height) = self.layout(s);
             let fonts = self.fonts.as_ref().unwrap();
@@ -460,18 +485,15 @@ impl App {
             let one = pf(1.0).max(1.0);
 
             {
-                let cv = Canvas::new(dc);
+                let cv = Canvas::from_bits(bits as *mut u8, cw, ch);
+                cv.clear(p.bg, bg_a);
                 let wh = |r: &RECT| (r.left, r.top, r.right - r.left, r.bottom - r.top);
                 for el in &elems {
                     match el {
-                        Elem::Icon { r } => {
-                            if !fonts.icon.is_null() {
-                                DrawIconEx(dc, r.left, r.top, fonts.icon, r.right - r.left, r.bottom - r.top, 0, null_mut(), DI_NORMAL);
-                            }
-                        }
+                        Elem::Icon { r } => icon_at = Some(*r),
                         Elem::Text { r, text, font, color, flags } => {
                             let c = match color { C::Text => p.text, C::Sub => p.sub, C::Muted => p.muted };
-                            draw_text(dc, text, *r, fonts.get(*font), c, *flags);
+                            cv.text(dc, text, *r, fonts.get(*font), c, *flags);
                         }
                         Elem::Line { r } => {
                             let (x, y, w, h) = wh(r);
@@ -479,7 +501,7 @@ impl App {
                         }
                         Elem::Panel { r } => {
                             let (x, y, w, h) = wh(r);
-                            cv.round(x, y, w, h, pf(16.0), p.panel);
+                            cv.round_a(x, y, w, h, pf(16.0), p.panel, sa);
                             cv.outline(x, y, w, h, pf(16.0), p.border, one);
                         }
                         Elem::Toggle { r, hr, on, .. } => {
@@ -505,15 +527,15 @@ impl App {
                                 let (fx, fy, fw, fh) = (x + pi(4.0), y + pi(2.0) + dip, w - pi(8.0), h - pi(10.0));
                                 cv.round(fx, fy, fw, fh, pf(8.0), CAP_TOP);
                                 cv.circle((fx + fw) as f32 - pf(8.0), fy as f32 + pf(8.0), pf(2.5), COPPER);
-                                draw_text(dc, name, rect(fx + m, fy + pi(3.0), fx + fw - m, fy + pi(21.0)), fonts.get(F::Strong), CAP_INK, center);
-                                draw_text(dc, blurb, rect(fx + m, fy + pi(19.0), fx + fw - m, fy + fh - pi(2.0)), fonts.get(F::Small), CAP_SUB, center);
+                                cv.text(dc, name, rect(fx + m, fy + pi(3.0), fx + fw - m, fy + pi(21.0)), fonts.get(F::Strong), CAP_INK, center);
+                                cv.text(dc, blurb, rect(fx + m, fy + pi(19.0), fx + fw - m, fy + fh - pi(2.0)), fonts.get(F::Small), CAP_SUB, center);
                             } else {
                                 let hv = is_hover(r);
                                 let dip = if is_pressed(r) { pi(1.0) } else { 0 };
-                                cv.round(x, y + dip, w, h - dip, pf(10.0), if hv { p.hover } else { p.card });
+                                cv.round_a(x, y + dip, w, h - dip, pf(10.0), if hv { p.hover } else { p.card }, sa);
                                 cv.outline(x, y + dip, w, h - dip, pf(10.0), p.border, one);
-                                draw_text(dc, name, rect(x + m, y + pi(6.0) + dip, x + w - m, y + pi(26.0) + dip), fonts.get(F::Name), p.text, center);
-                                draw_text(dc, blurb, rect(x + m, y + pi(24.0) + dip, x + w - m, y + h - pi(6.0) + dip), fonts.get(F::Small), p.muted, center);
+                                cv.text(dc, name, rect(x + m, y + pi(6.0) + dip, x + w - m, y + pi(26.0) + dip), fonts.get(F::Name), p.text, center);
+                                cv.text(dc, blurb, rect(x + m, y + pi(24.0) + dip, x + w - m, y + h - pi(6.0) + dip), fonts.get(F::Small), p.muted, center);
                             }
                         }
                         Elem::Slider { r, value, .. } => {
@@ -530,19 +552,19 @@ impl App {
                         }
                         Elem::SegBg { r } => {
                             let (x, y, w, h) = wh(r);
-                            cv.round(x, y, w, h, pf(10.0), p.card);
+                            cv.round_a(x, y, w, h, pf(10.0), p.card, sa);
                             cv.outline(x, y, w, h, pf(10.0), p.border, one);
                         }
                         Elem::SegPart { r, label, selected, .. } => {
                             let i = pi(4.0);
                             let (x, y, w, h) = (r.left + i, r.top + i, r.right - r.left - 2 * i, r.bottom - r.top - 2 * i);
                             if *selected {
-                                cv.round(x, y, w, h, pf(6.0), p.raised);
+                                cv.round_a(x, y, w, h, pf(6.0), p.raised, sa2);
                                 cv.outline(x, y, w, h, pf(6.0), p.border, one);
                             } else if is_hover(r) {
-                                cv.round(x, y, w, h, pf(6.0), p.hover);
+                                cv.round_a(x, y, w, h, pf(6.0), p.hover, sa2);
                             }
-                            draw_text(dc, label, *r, fonts.get(if *selected { F::Strong } else { F::Body }),
+                            cv.text(dc, label, *r, fonts.get(if *selected { F::Strong } else { F::Body }),
                                       if *selected { p.text } else { p.sub }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                         }
                         Elem::Button { r, label, primary, .. } => {
@@ -552,10 +574,10 @@ impl App {
                             if *primary {
                                 cv.round(x, y + dip, w, h - dip, pf(10.0), if hv { blend(p.on, p.bg, 0.88) } else { p.on });
                             } else {
-                                cv.round(x, y + dip, w, h - dip, pf(10.0), if hv { p.hover } else { p.card });
+                                cv.round_a(x, y + dip, w, h - dip, pf(10.0), if hv { p.hover } else { p.card }, sa);
                                 cv.outline(x, y + dip, w, h - dip, pf(10.0), p.border, one);
                             }
-                            draw_text(dc, label, rect(r.left, r.top + dip, r.right, r.bottom), fonts.get(F::Strong),
+                            cv.text(dc, label, rect(r.left, r.top + dip, r.right, r.bottom), fonts.get(F::Strong),
                                       if *primary { p.on_knob } else { p.text }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                         }
                         Elem::Keys { x, y, keys } => {
@@ -570,8 +592,8 @@ impl App {
                                 GetTextExtentPoint32W(dc, wk.as_ptr(), wk.len() as i32, &mut sz);
                                 let kw = (sz.cx + pi(16.0)).max(kh);
                                 cv.round(kx, *y, kw, kh, pf(6.0), p.border);
-                                cv.round(kx + pi(1.0), *y + pi(1.0), kw - pi(2.0), kh - pi(4.0), pf(5.0), p.card);
-                                draw_text(dc, k, rect(kx, *y, kx + kw, *y + kh - pi(2.0)), font, p.sub,
+                                cv.round_a(kx + pi(1.0), *y + pi(1.0), kw - pi(2.0), kh - pi(4.0), pf(5.0), p.card, sa);
+                                cv.text(dc, k, rect(kx, *y, kx + kw, *y + kh - pi(2.0)), font, p.sub,
                                           DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                                 kx += kw + pi(4.0);
                             }
@@ -581,6 +603,11 @@ impl App {
                 }
             }
 
+            // The icon goes on last with GDI, which blends its alpha into the buffer.
+            GdiFlush();
+            if let (Some(r), false) = (icon_at, fonts.icon.is_null()) {
+                DrawIconEx(dc, r.left, r.top, fonts.icon, r.right - r.left, r.bottom - r.top, 0, null_mut(), DI_NORMAL);
+            }
             BitBlt(hdc_win, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
             SelectObject(dc, old_bmp);
             DeleteObject(bmp);
@@ -663,12 +690,4 @@ impl App {
         self.update_tray(windows_sys::Win32::UI::Shell::NIM_MODIFY);
         self.refresh_ui();
     }
-}
-
-unsafe fn draw_text(dc: HDC, text: &str, mut r: RECT, font: HFONT, color: u32, flags: u32) {
-    let mut w: Vec<u16> = text.encode_utf16().collect();
-    let of = SelectObject(dc, font);
-    SetTextColor(dc, color);
-    DrawTextW(dc, w.as_mut_ptr(), w.len() as i32, &mut r, flags);
-    SelectObject(dc, of);
 }
