@@ -1,6 +1,10 @@
 //! The Tock window: a compact two-column panel. Switches on the left, controls on the right.
 //! Drawn into a back buffer with GDI+ (anti-aliased shapes) and GDI (ClearType text):
 //! no UI framework, so it costs almost no RAM. Closing it hides it; Tock keeps running in the tray.
+//!
+//! Design: quiet graphite chrome, one bright moment. The selected switch is drawn as a real
+//! PBT keycap (cream top face, side wall, soft shadow, copper stem dot). Keycaps are the
+//! signature and appear only there and in the shortcut hint. Spacing sits on a 4px grid.
 
 use crate::gfx::Canvas;
 use crate::synth::{FAMILIES, PROFILES};
@@ -21,10 +25,10 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const UI_CLASS: &str = "TockWindow";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
-// Layout in device-independent pixels.
-const PAD: f32 = 20.0;
-const LEFT_W: f32 = 354.0;
-const GUTTER: f32 = 18.0;
+// Layout in device-independent pixels, all on a 4px grid.
+const PAD: f32 = 24.0;
+const LEFT_W: f32 = 352.0; // three 112px switches with 8px gaps
+const GUTTER: f32 = 24.0;
 const RIGHT_W: f32 = 232.0;
 const WIDTH: f32 = PAD + LEFT_W + GUTTER + RIGHT_W + PAD;
 
@@ -43,12 +47,14 @@ enum F {
     Name,
     Small,
     Body,
+    Strong,
 }
 
 #[derive(Clone, Copy)]
 enum C {
     Text,
     Sub,
+    Muted,
 }
 
 enum Elem {
@@ -61,6 +67,7 @@ enum Elem {
     SegBg { r: RECT },
     SegPart { r: RECT, label: &'static str, selected: bool, hit: Hit },
     Button { r: RECT, label: &'static str, primary: bool, hit: Hit },
+    Keys { x: i32, y: i32, keys: &'static [&'static str] },
     Line { r: RECT },
 }
 
@@ -79,7 +86,7 @@ impl Elem {
 /// Fonts and the header icon, made for one DPI.
 pub struct Fonts {
     dpi: u32,
-    f: [HFONT; 6],
+    f: [HFONT; 7],
     icon: HICON,
 }
 
@@ -92,9 +99,10 @@ impl Fonts {
                 OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
                 DEFAULT_PITCH as u32, face.as_ptr())
         };
-        let isz = (30.0 * s).round() as i32;
+        let isz = (32.0 * s).round() as i32;
         let icon = unsafe { LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, isz, isz, 0) } as HICON;
-        Fonts { dpi, f: [mk(18.0, 600), mk(12.0, 400), mk(10.0, 700), mk(12.5, 600), mk(11.0, 400), mk(12.5, 400)], icon }
+        // Title, status, group label, switch name, small, body, strong. Weights 400 and 600 only.
+        Fonts { dpi, f: [mk(18.0, 600), mk(12.0, 400), mk(12.0, 400), mk(13.0, 400), mk(11.0, 400), mk(13.0, 400), mk(13.0, 600)], icon }
     }
     fn get(&self, f: F) -> HFONT {
         self.f[f as usize]
@@ -114,21 +122,24 @@ impl Drop for Fonts {
     }
 }
 
+/// Graphite ramp, three text roles, one copper accent used only on the selected keycap.
 struct Pal {
     bg: u32,
     panel: u32,
     card: u32,
     hover: u32,
+    raised: u32,
     border: u32,
     text: u32,
     sub: u32,
-    accent: u32,
-    on_accent: u32,
-    soft: u32,
-    line: u32,
-    track: u32,
+    muted: u32,
+    on: u32,      // "on" controls: the primary text tone, not the accent
+    on_knob: u32,
     off: u32,
     knob: u32,
+    track: u32,
+    line: u32,
+    shadow: u32,
 }
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -141,19 +152,24 @@ fn blend(a: u32, b: u32, t: f32) -> u32 {
     mix(0) | (mix(8) << 8) | (mix(16) << 16)
 }
 
+// The keycap moment: warm PBT plastic and a copper stem. Same in both themes.
+const CAP_TOP: u32 = rgb(246, 242, 232);
+const CAP_SIDE: u32 = rgb(205, 196, 178);
+const CAP_INK: u32 = rgb(44, 38, 31);
+const CAP_SUB: u32 = rgb(122, 111, 96);
+const COPPER: u32 = rgb(224, 112, 40);
+
 fn pal(dark: bool) -> Pal {
     if dark {
-        let (bg, accent) = (rgb(22, 24, 29), rgb(255, 140, 66));
-        Pal { bg, panel: rgb(30, 33, 40), card: rgb(36, 39, 47), hover: rgb(45, 49, 59), border: rgb(52, 56, 66),
-              text: rgb(237, 237, 240), sub: rgb(142, 148, 160), accent, on_accent: rgb(28, 20, 14),
-              soft: blend(accent, rgb(36, 39, 47), 0.18), line: rgb(46, 50, 59), track: rgb(56, 60, 70),
-              off: rgb(70, 75, 87), knob: rgb(250, 250, 250) }
+        Pal { bg: rgb(22, 23, 26), panel: rgb(29, 30, 34), card: rgb(34, 35, 40), hover: rgb(42, 44, 50), raised: rgb(52, 54, 61),
+              border: rgb(48, 50, 56), text: rgb(236, 236, 238), sub: rgb(156, 158, 165), muted: rgb(110, 112, 120),
+              on: rgb(236, 236, 238), on_knob: rgb(22, 23, 26), off: rgb(64, 66, 74), knob: rgb(236, 236, 238),
+              track: rgb(56, 58, 65), line: rgb(43, 45, 51), shadow: rgb(10, 10, 12) }
     } else {
-        let (bg, accent) = (rgb(244, 243, 240), rgb(222, 101, 22));
-        Pal { bg, panel: rgb(252, 251, 249), card: rgb(255, 255, 255), hover: rgb(240, 238, 233), border: rgb(224, 221, 214),
-              text: rgb(28, 28, 31), sub: rgb(112, 112, 118), accent, on_accent: rgb(255, 255, 255),
-              soft: blend(accent, rgb(255, 255, 255), 0.12), line: rgb(230, 227, 221), track: rgb(222, 219, 212),
-              off: rgb(200, 197, 190), knob: rgb(255, 255, 255) }
+        Pal { bg: rgb(243, 243, 241), panel: rgb(250, 250, 249), card: rgb(255, 255, 255), hover: rgb(238, 238, 235), raised: rgb(255, 255, 255),
+              border: rgb(222, 222, 218), text: rgb(28, 28, 30), sub: rgb(96, 96, 102), muted: rgb(140, 140, 146),
+              on: rgb(28, 28, 30), on_knob: rgb(255, 255, 255), off: rgb(204, 204, 200), knob: rgb(255, 255, 255),
+              track: rgb(220, 220, 216), line: rgb(230, 230, 226), shadow: rgb(190, 186, 178) }
     }
 }
 
@@ -165,6 +181,10 @@ fn inside(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+fn same(a: &RECT, b: &RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
 fn tone_name(t: f64) -> &'static str {
     match t {
         t if t < -0.6 => "Warm",
@@ -172,6 +192,14 @@ fn tone_name(t: f64) -> &'static str {
         t if t <= 0.2 => "Neutral",
         t if t <= 0.6 => "Brighter",
         _ => "Bright",
+    }
+}
+
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c.flat_map(|ch| ch.to_lowercase())).collect(),
+        None => String::new(),
     }
 }
 
@@ -196,7 +224,7 @@ pub unsafe fn register(hinst: HINSTANCE, icon: HICON) {
 
 pub unsafe fn create(hinst: HINSTANCE) -> HWND {
     let (class, title) = (wide(UI_CLASS), wide("Tock"));
-    CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 660, 500,
+    CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 680, 520,
         null_mut(), null_mut(), hinst, null())
 }
 
@@ -216,7 +244,6 @@ unsafe extern "system" fn ui_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
         }
         WM_ERASEBKGND => Some(1),
         WM_SETCURSOR if (l & 0xFFFF) as u32 == HTCLIENT => {
-            // Hand cursor over anything clickable.
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             ScreenToClient(hwnd, &mut pt);
@@ -307,56 +334,56 @@ impl App {
         let lw = px(LEFT_W);
         let rx = lx + lw + px(GUTTER);
         let rw = w - pad - rx;
-        let mut y = px(16.0);
+        let mut y = px(20.0);
 
-        // Header: icon, name, live stats, master switch.
-        e.push(Elem::Icon { r: rect(lx, y + px(3.0), lx + px(30.0), y + px(33.0)) });
-        let tx = lx + px(42.0);
-        e.push(Elem::Text { r: rect(tx, y, rx, y + px(22.0)), text: "Tock".into(), font: F::Title, color: C::Text, flags: single });
-        e.push(Elem::Text { r: rect(tx, y + px(21.0), rx + px(60.0), y + px(37.0)), text: self.status_line(), font: F::Status, color: C::Sub, flags: single });
-        let tr = rect(w - pad - px(44.0), y + px(7.0), w - pad, y + px(31.0));
-        let label_r = rect(w - pad - px(150.0), y, w - pad - px(54.0), y + px(38.0));
+        // Header: icon, name, live figures, master switch.
+        e.push(Elem::Icon { r: rect(lx, y + px(4.0), lx + px(32.0), y + px(36.0)) });
+        let tx = lx + px(44.0);
+        e.push(Elem::Text { r: rect(tx, y, rx, y + px(24.0)), text: "Tock".into(), font: F::Title, color: C::Text, flags: single });
+        e.push(Elem::Text { r: rect(tx, y + px(24.0), rx + px(64.0), y + px(40.0)), text: self.status_line(), font: F::Status, color: C::Sub, flags: single });
+        let tr = rect(w - pad - px(44.0), y + px(8.0), w - pad, y + px(32.0));
+        let label_r = rect(w - pad - px(152.0), y, w - pad - px(56.0), y + px(40.0));
         e.push(Elem::Text { r: label_r, text: if st.enabled { "Sound on".into() } else { "Sound off".into() }, font: F::Body, color: C::Sub, flags: single | DT_RIGHT });
-        e.push(Elem::Toggle { r: tr, hr: rect(label_r.left, y, w - pad, y + px(38.0)), on: st.enabled, hit: Hit::Cmd(CMD_ENABLED) });
-        y += px(52.0);
+        e.push(Elem::Toggle { r: tr, hr: rect(label_r.left, y, w - pad, y + px(40.0)), on: st.enabled, hit: Hit::Cmd(CMD_ENABLED) });
+        y += px(64.0);
         let top = y;
 
-        // Left column: switch grid by family.
-        let gap = px(6.0);
+        // Left column: switch grid by family. Label sits 8 above its row, groups 16 apart.
+        let gap = px(8.0);
         let colw = (lw - 2 * gap) / 3;
-        let bh = px(42.0);
+        let bh = px(48.0);
         let cur = self.profile_index();
         let mut ly = top;
         for fam in FAMILIES {
-            e.push(Elem::Text { r: rect(lx + px(2.0), ly, lx + lw, ly + px(14.0)), text: fam.to_uppercase(), font: F::Label, color: C::Sub, flags: single });
-            ly += px(18.0);
+            e.push(Elem::Text { r: rect(lx, ly, lx + lw, ly + px(16.0)), text: sentence(fam), font: F::Label, color: C::Sub, flags: single });
+            ly += px(24.0);
             for (k, (i, p)) in PROFILES.iter().enumerate().filter(|(_, p)| p.family == fam).enumerate() {
                 let x = lx + (k as i32 % 3) * (colw + gap);
                 e.push(Elem::SwitchBtn { r: rect(x, ly, x + colw, ly + bh), name: p.name, blurb: p.blurb, selected: i == cur, hit: Hit::Cmd(CMD_PROFILE + i) });
             }
-            ly += bh + px(10.0);
+            ly += bh + px(16.0);
         }
-        let bottom = ly - px(10.0);
+        let bottom = ly - px(16.0);
 
         // Right column: one panel of controls, as tall as the grid.
         e.push(Elem::Panel { r: rect(rx, top, rx + rw, bottom) });
-        let ip = px(14.0);
+        let ip = px(16.0);
         let (cx0, cx1) = (rx + ip, rx + rw - ip);
-        let mut cy = top + px(12.0);
+        let mut cy = top + px(16.0);
         let row = |e: &mut Vec<Elem>, cy: i32, left: &str, right: String| {
-            e.push(Elem::Text { r: rect(cx0, cy, cx1, cy + px(18.0)), text: left.into(), font: F::Body, color: C::Text, flags: single });
-            e.push(Elem::Text { r: rect(cx0, cy, cx1, cy + px(18.0)), text: right, font: F::Body, color: C::Sub, flags: single | DT_RIGHT });
+            e.push(Elem::Text { r: rect(cx0, cy, cx1, cy + px(20.0)), text: left.into(), font: F::Body, color: C::Text, flags: single });
+            e.push(Elem::Text { r: rect(cx0, cy, cx1, cy + px(20.0)), text: right, font: F::Body, color: C::Sub, flags: single | DT_RIGHT });
         };
         row(&mut e, cy, "Volume", format!("{}%", (st.volume * 100.0).round()));
-        cy += px(20.0);
-        e.push(Elem::Slider { r: rect(cx0, cy, cx1, cy + px(22.0)), value: st.volume as f32, hit: Hit::Volume });
-        cy += px(28.0);
+        cy += px(24.0);
+        e.push(Elem::Slider { r: rect(cx0, cy, cx1, cy + px(20.0)), value: st.volume as f32, hit: Hit::Volume });
+        cy += px(36.0);
         row(&mut e, cy, "Tone", tone_name(st.tone).into());
-        cy += px(20.0);
-        e.push(Elem::Slider { r: rect(cx0, cy, cx1, cy + px(22.0)), value: ((st.tone + 1.0) / 2.0) as f32, hit: Hit::Tone });
-        cy += px(30.0);
+        cy += px(24.0);
+        e.push(Elem::Slider { r: rect(cx0, cy, cx1, cy + px(20.0)), value: ((st.tone + 1.0) / 2.0) as f32, hit: Hit::Tone });
+        cy += px(36.0);
         e.push(Elem::Line { r: rect(cx0, cy, cx1, cy + px(1.0).max(1)) });
-        cy += px(6.0);
+        cy += px(12.0);
 
         let login = sys::launch_at_login();
         for (label, on, cmd) in [
@@ -365,18 +392,18 @@ impl App {
             ("Mouse clicks", st.mouse, CMD_MOUSE),
             ("Launch at login", login, CMD_LOGIN),
         ] {
-            let rh = px(30.0);
-            e.push(Elem::Text { r: rect(cx0, cy, cx1 - px(44.0), cy + rh), text: label.into(), font: F::Body, color: C::Text, flags: single });
-            let t = rect(cx1 - px(36.0), cy + px(6.0), cx1, cy + px(24.0));
+            let rh = px(36.0);
+            e.push(Elem::Text { r: rect(cx0, cy, cx1 - px(48.0), cy + rh), text: label.into(), font: F::Body, color: C::Text, flags: single });
+            let t = rect(cx1 - px(36.0), cy + px(8.0), cx1, cy + px(28.0));
             e.push(Elem::Toggle { r: t, hr: rect(rx, cy, rx + rw, cy + rh), on, hit: Hit::Cmd(cmd) });
             cy += rh;
         }
-        cy += px(6.0);
+        cy += px(12.0);
         e.push(Elem::Line { r: rect(cx0, cy, cx1, cy + px(1.0).max(1)) });
-        cy += px(10.0);
-        e.push(Elem::Text { r: rect(cx0, cy, cx1, cy + px(18.0)), text: "When the mic is in use".into(), font: F::Body, color: C::Text, flags: single });
-        cy += px(24.0);
-        let seg = rect(cx0, cy, cx1, cy + px(28.0));
+        cy += px(16.0);
+        e.push(Elem::Text { r: rect(cx0, cy, cx1, cy + px(20.0)), text: "When the mic is in use".into(), font: F::Body, color: C::Text, flags: single });
+        cy += px(28.0);
+        let seg = rect(cx0, cy, cx1, cy + px(32.0));
         e.push(Elem::SegBg { r: seg });
         let sw = (seg.right - seg.left) / 3;
         for (i, m) in CallMode::ALL.iter().enumerate() {
@@ -384,19 +411,21 @@ impl App {
             let r = if i == 2 { seg.right } else { l + sw };
             e.push(Elem::SegPart { r: rect(l, seg.top, r, seg.bottom), label: m.name(), selected: *m == st.call_mode, hit: Hit::Cmd(CMD_CALL + i) });
         }
-        let panel_bottom = bottom.max(cy + px(28.0) + px(14.0));
+        let panel_bottom = bottom.max(cy + px(32.0) + px(16.0));
         if let Some(Elem::Panel { r }) = e.iter_mut().find(|el| matches!(el, Elem::Panel { .. })) {
             r.bottom = panel_bottom;
         }
 
-        // Footer: hint on the left, actions on the right.
-        let fy = panel_bottom + px(14.0);
-        let bh = px(32.0);
-        e.push(Elem::Text { r: rect(lx + px(2.0), fy, rx - px(8.0), fy + bh), text: "Ctrl+Alt+Shift+K turns sound on or off. Closing keeps Tock in the tray.".into(), font: F::Small, color: C::Sub, flags: single });
-        let qw = px(76.0);
+        // Footer: the shortcut as keycaps on the left, actions on the right.
+        let fy = panel_bottom + px(16.0);
+        let bh = px(36.0);
+        static KEYS: [&str; 4] = ["Ctrl", "Alt", "Shift", "K"];
+        e.push(Elem::Keys { x: lx, y: fy + (bh - px(24.0)) / 2, keys: &KEYS });
+        e.push(Elem::Text { r: rect(lx + px(148.0), fy, rx - px(8.0), fy + bh), text: "turns sound on or off".into(), font: F::Small, color: C::Muted, flags: single });
+        let qw = px(80.0);
         e.push(Elem::Button { r: rect(w - pad - qw, fy, w - pad, fy + bh), label: "Quit", primary: false, hit: Hit::Cmd(CMD_QUIT) });
-        e.push(Elem::Button { r: rect(rx, fy, w - pad - qw - px(8.0), fy + bh), label: "\u{25B6}  Play sample", primary: true, hit: Hit::Cmd(CMD_DEMO) });
-        (e, fy + bh + px(18.0))
+        e.push(Elem::Button { r: rect(rx, fy, w - pad - qw - px(8.0), fy + bh), label: "Play sample", primary: true, hit: Hit::Cmd(CMD_DEMO) });
+        (e, fy + bh + px(20.0))
     }
 
     pub fn paint_ui(&mut self, hdc_win: HDC) {
@@ -407,6 +436,7 @@ impl App {
             }
             let s = dpi as f32 / 96.0;
             let pf = |v: f32| v * s;
+            let pi = |v: f32| (v * s).round() as i32;
             let p = pal(self.dark);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(self.ui, &mut rc);
@@ -425,6 +455,9 @@ impl App {
             let hov = self.hover_pt;
             let dragging = self.drag.is_some();
             let is_hover = |r: &RECT| !dragging && hov.is_some_and(|(x, y)| inside(r, x, y));
+            let pressed_r = self.pressed.and_then(|i| self.ui_hits.get(i)).map(|(r, _)| *r);
+            let is_pressed = |r: &RECT| pressed_r.is_some_and(|pr| same(&pr, r)) && is_hover(r);
+            let one = pf(1.0).max(1.0);
 
             {
                 let cv = Canvas::new(dc);
@@ -437,7 +470,7 @@ impl App {
                             }
                         }
                         Elem::Text { r, text, font, color, flags } => {
-                            let c = match color { C::Text => p.text, C::Sub => p.sub };
+                            let c = match color { C::Text => p.text, C::Sub => p.sub, C::Muted => p.muted };
                             draw_text(dc, text, *r, fonts.get(*font), c, *flags);
                         }
                         Elem::Line { r } => {
@@ -446,77 +479,103 @@ impl App {
                         }
                         Elem::Panel { r } => {
                             let (x, y, w, h) = wh(r);
-                            cv.round(x, y, w, h, pf(12.0), p.panel);
-                            cv.outline(x, y, w, h, pf(12.0), p.border, pf(1.0).max(1.0));
+                            cv.round(x, y, w, h, pf(16.0), p.panel);
+                            cv.outline(x, y, w, h, pf(16.0), p.border, one);
                         }
                         Elem::Toggle { r, hr, on, .. } => {
                             let (x, y, w, h) = wh(r);
-                            let mut track = if *on { p.accent } else { p.off };
+                            let mut track = if *on { p.on } else { p.off };
                             if is_hover(hr) {
-                                track = blend(track, p.text, 0.86);
+                                track = blend(track, p.bg, 0.85);
                             }
                             cv.round(x, y, w, h, h as f32 / 2.0, track);
                             let rad = h as f32 / 2.0 - pf(3.0);
                             let kx = if *on { (x + w) as f32 - h as f32 / 2.0 } else { x as f32 + h as f32 / 2.0 };
-                            cv.circle(kx, y as f32 + h as f32 / 2.0, rad, p.knob);
+                            cv.circle(kx, y as f32 + h as f32 / 2.0, rad, if *on { p.on_knob } else { p.knob });
                         }
                         Elem::SwitchBtn { r, name, blurb, selected, .. } => {
                             let (x, y, w, h) = wh(r);
-                            let hv = is_hover(r);
-                            let bg = if *selected { p.soft } else if hv { p.hover } else { p.card };
-                            cv.round(x, y, w, h, pf(10.0), bg);
-                            if *selected {
-                                cv.outline(x, y, w, h, pf(10.0), p.accent, pf(1.5));
-                            } else {
-                                cv.outline(x, y, w, h, pf(10.0), if hv { blend(p.border, p.text, 0.7) } else { p.border }, pf(1.0).max(1.0));
-                            }
                             let center = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-                            let m = (pf(4.0)) as i32;
-                            draw_text(dc, name, rect(r.left + m, r.top + (pf(4.0)) as i32, r.right - m, r.top + (pf(23.0)) as i32),
-                                      fonts.get(F::Name), if *selected { p.accent } else { p.text }, center);
-                            draw_text(dc, blurb, rect(r.left + m, r.top + (pf(21.0)) as i32, r.right - m, r.bottom - (pf(4.0)) as i32),
-                                      fonts.get(F::Small), p.sub, center);
+                            let m = pi(4.0);
+                            if *selected {
+                                // The moment: a cream PBT keycap with a side wall, a soft shadow and a copper stem.
+                                let dip = if is_pressed(r) { pi(2.0) } else { 0 };
+                                cv.round(x, y + pi(3.0), w, h - pi(2.0), pf(10.0), blend(p.shadow, p.bg, 0.55));
+                                cv.round(x, y + dip, w, h - dip, pf(10.0), CAP_SIDE);
+                                let (fx, fy, fw, fh) = (x + pi(4.0), y + pi(2.0) + dip, w - pi(8.0), h - pi(10.0));
+                                cv.round(fx, fy, fw, fh, pf(8.0), CAP_TOP);
+                                cv.circle((fx + fw) as f32 - pf(8.0), fy as f32 + pf(8.0), pf(2.5), COPPER);
+                                draw_text(dc, name, rect(fx + m, fy + pi(3.0), fx + fw - m, fy + pi(21.0)), fonts.get(F::Strong), CAP_INK, center);
+                                draw_text(dc, blurb, rect(fx + m, fy + pi(19.0), fx + fw - m, fy + fh - pi(2.0)), fonts.get(F::Small), CAP_SUB, center);
+                            } else {
+                                let hv = is_hover(r);
+                                let dip = if is_pressed(r) { pi(1.0) } else { 0 };
+                                cv.round(x, y + dip, w, h - dip, pf(10.0), if hv { p.hover } else { p.card });
+                                cv.outline(x, y + dip, w, h - dip, pf(10.0), p.border, one);
+                                draw_text(dc, name, rect(x + m, y + pi(6.0) + dip, x + w - m, y + pi(26.0) + dip), fonts.get(F::Name), p.text, center);
+                                draw_text(dc, blurb, rect(x + m, y + pi(24.0) + dip, x + w - m, y + h - pi(6.0) + dip), fonts.get(F::Small), p.muted, center);
+                            }
                         }
                         Elem::Slider { r, value, .. } => {
-                            let kr = pf(8.0);
+                            let kr = pf(7.0);
                             let cy = (r.top + r.bottom) as f32 / 2.0;
                             let (x0, x1) = (r.left as f32 + kr, r.right as f32 - kr);
                             let kx = x0 + (x1 - x0) * value.clamp(0.0, 1.0);
                             let th = pf(4.0).max(2.0);
                             let ty = (cy - th / 2.0).round() as i32;
                             cv.round(x0 as i32, ty, (x1 - x0) as i32, th as i32, th / 2.0, p.track);
-                            cv.round(x0 as i32, ty, (kx - x0) as i32, th as i32, th / 2.0, p.accent);
+                            cv.round(x0 as i32, ty, (kx - x0) as i32, th as i32, th / 2.0, p.sub);
                             let grow = if is_hover(r) || dragging { pf(1.0) } else { 0.0 };
-                            cv.circle(kx, cy, kr + grow, p.accent);
-                            cv.circle(kx, cy, kr + grow - pf(3.0), p.knob);
+                            cv.circle(kx, cy, kr + grow, p.on);
                         }
                         Elem::SegBg { r } => {
                             let (x, y, w, h) = wh(r);
-                            cv.round(x, y, w, h, pf(8.0), p.card);
-                            cv.outline(x, y, w, h, pf(8.0), p.border, pf(1.0).max(1.0));
+                            cv.round(x, y, w, h, pf(10.0), p.card);
+                            cv.outline(x, y, w, h, pf(10.0), p.border, one);
                         }
                         Elem::SegPart { r, label, selected, .. } => {
-                            let i = pf(3.0) as i32;
+                            let i = pi(4.0);
                             let (x, y, w, h) = (r.left + i, r.top + i, r.right - r.left - 2 * i, r.bottom - r.top - 2 * i);
                             if *selected {
-                                cv.round(x, y, w, h, pf(6.0), p.accent);
+                                cv.round(x, y, w, h, pf(6.0), p.raised);
+                                cv.outline(x, y, w, h, pf(6.0), p.border, one);
                             } else if is_hover(r) {
                                 cv.round(x, y, w, h, pf(6.0), p.hover);
                             }
-                            draw_text(dc, label, *r, fonts.get(if *selected { F::Name } else { F::Body }),
-                                      if *selected { p.on_accent } else { p.text }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                            draw_text(dc, label, *r, fonts.get(if *selected { F::Strong } else { F::Body }),
+                                      if *selected { p.text } else { p.sub }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                         }
                         Elem::Button { r, label, primary, .. } => {
                             let (x, y, w, h) = wh(r);
                             let hv = is_hover(r);
+                            let dip = if is_pressed(r) { pi(1.0) } else { 0 };
                             if *primary {
-                                cv.round(x, y, w, h, pf(8.0), if hv { blend(p.accent, p.knob, 0.88) } else { p.accent });
+                                cv.round(x, y + dip, w, h - dip, pf(10.0), if hv { blend(p.on, p.bg, 0.88) } else { p.on });
                             } else {
-                                cv.round(x, y, w, h, pf(8.0), if hv { p.hover } else { p.card });
-                                cv.outline(x, y, w, h, pf(8.0), p.border, pf(1.0).max(1.0));
+                                cv.round(x, y + dip, w, h - dip, pf(10.0), if hv { p.hover } else { p.card });
+                                cv.outline(x, y + dip, w, h - dip, pf(10.0), p.border, one);
                             }
-                            draw_text(dc, label, *r, fonts.get(F::Name), if *primary { p.on_accent } else { p.text },
-                                      DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                            draw_text(dc, label, rect(r.left, r.top + dip, r.right, r.bottom), fonts.get(F::Strong),
+                                      if *primary { p.on_knob } else { p.text }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                        }
+                        Elem::Keys { x, y, keys } => {
+                            // Small keycaps: a raised face over a slightly deeper base.
+                            let font = fonts.get(F::Small);
+                            let of = SelectObject(dc, font);
+                            let mut kx = *x;
+                            let kh = pi(24.0);
+                            for k in keys.iter() {
+                                let wk: Vec<u16> = k.encode_utf16().collect();
+                                let mut sz = SIZE { cx: 0, cy: 0 };
+                                GetTextExtentPoint32W(dc, wk.as_ptr(), wk.len() as i32, &mut sz);
+                                let kw = (sz.cx + pi(16.0)).max(kh);
+                                cv.round(kx, *y, kw, kh, pf(6.0), p.border);
+                                cv.round(kx + pi(1.0), *y + pi(1.0), kw - pi(2.0), kh - pi(4.0), pf(5.0), p.card);
+                                draw_text(dc, k, rect(kx, *y, kx + kw, *y + kh - pi(2.0)), font, p.sub,
+                                          DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                                kx += kw + pi(4.0);
+                            }
+                            SelectObject(dc, of);
                         }
                     }
                 }
@@ -565,6 +624,7 @@ impl App {
                             self.apply_drag(h, x);
                         }
                     }
+                    self.refresh_ui();
                 }
                 WM_LBUTTONUP => {
                     if let Some(d) = self.drag.take() {
@@ -589,7 +649,7 @@ impl App {
 
     fn apply_drag(&mut self, h: Hit, x: i32) {
         let Some((r, _)) = self.ui_hits.iter().find(|(_, hit)| *hit == h).copied() else { return };
-        let kr = (8.0 * self.scale()).round() as i32;
+        let kr = (7.0 * self.scale()).round() as i32;
         let span = (r.right - r.left - 2 * kr).max(1);
         let v = ((x - r.left - kr) as f64 / span as f64).clamp(0.0, 1.0);
         match h {
